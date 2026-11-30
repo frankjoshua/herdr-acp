@@ -242,7 +242,9 @@ class PaneAgent:
                 self.reader, self.pid = PiSession(pid, kind, path), pid
                 log.info("tailing reported %s session %s", kind, self.reader.path)
                 return
-        if self.reader and pid == self.pid and (kind or isinstance(self.reader, ScreenDiff)):
+        # Same process and the reader fits it: keep it. A program that execs another in place keeps its pid
+        # (rostr's sleep screen starting omp), so a screen reader gives way once an agent is known there.
+        if self.reader and pid == self.pid and (kind is None) == isinstance(self.reader, ScreenDiff):
             return
         if kind and pid:
             reader = _transcript_reader(kind, pid)
@@ -890,6 +892,15 @@ def _selfcheck() -> None:
                 f.write('{"type":"message","message":{"role":"user","content":"reported session"}}\n')
             ups = await agent.reader.poll()
             assert ups[0].content.text == "reported session", ups
+        # (m) a program that execs omp in place keeps its pid: the screen reader gives way to omp's session
+        class Exec(Pane):
+            async def process(self): return (os.getpid(), "omp")
+        a = PaneAgent(Exec(agent=None))
+        a.reader, a.pid = ScreenDiff(a.transport.read_screen), os.getpid()
+        await a._pick_reader()
+        assert isinstance(a.reader, PiSession), a.reader
+        await a._pick_reader()
+        assert isinstance(a.reader, PiSession), "kept once it fits"
         print("main ok")
 
     asyncio.run(asyncio.wait_for(go(), 20))  # a broken case hangs a turn; fail it instead
