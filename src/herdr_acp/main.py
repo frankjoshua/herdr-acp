@@ -121,6 +121,19 @@ class PaneAgent:
         pid, name = await self.transport.process()
         # Herdr may not detect an agent it can't see (e.g. codex inside tmux); the process name will.
         kind = next((k for k in (self.agent, name) if k in KNOWN), None)
+        if kind in ("pi", "omp") and pid:
+            ref = (await self.transport.info()).get("agent_session") or {}
+            if (ref.get("agent") == kind and ref.get("kind") == "path"
+                    and os.path.isfile(path := ref["value"])):
+                if pid == self.pid and isinstance(self.reader, PiSession):
+                    if self.reader.path == path:
+                        return
+                    if self.reader.path is None:
+                        self.reader.path = path  # first discovery must read records already written
+                        return
+                self.reader, self.pid = PiSession(pid, kind, path), pid
+                log.info("tailing reported %s session %s", kind, self.reader.path)
+                return
         if self.reader and pid == self.pid and (kind or isinstance(self.reader, ScreenDiff)):
             return
         if kind == "claude" and pid:
@@ -251,7 +264,9 @@ class PaneAgent:
                 if e.code != "agent_prompt_stalled":
                     raise
                 await self._pump()
-                stalled = True
+                if self.agent == "omp" and self.starts == starts:
+                    await self._enter_omp_draft(text, starts)
+                stalled = self.starts == starts
             finally:
                 await self._notify()
 
@@ -359,6 +374,22 @@ class PaneAgent:
             req.cancel()
             gone.cancel()
 
+    async def _enter_omp_draft(self, text: str, starts: int) -> None:
+        """After Herdr stalls, press Enter only while OMP still shows the typed draft."""
+        last_line = text.strip().rsplit("\n", 1)[-1]
+        for _ in range(PRESSES - 1):
+            screen = await self.transport.read_visible()
+            bottom = next((r.strip() for r in reversed(screen.splitlines()) if r.strip()), "")
+            if self.starts > starts or not last_line or bottom != f"╰─ {last_line}" or parse_dialog(screen):
+                return
+            log.info("OMP still shows the unsent prompt; pressing Enter again")
+            await self.transport.send_keys("enter")
+            try:
+                await asyncio.wait_for(self._until(lambda: self.starts > starts), KEY_TAKEN)
+                return
+            except asyncio.TimeoutError:
+                await self._pump()
+
     async def _type(self, text: str, starts: int) -> None:
         """Type a prompt and Enter, then confirm the agent took it: its transcript records the user
         message. Through a tmux client an Enter can arrive with the pasted text and be swallowed
@@ -413,6 +444,7 @@ def main() -> None:
 def _selfcheck() -> None:
     """Turn ends and dialog answering against a scripted pane; no Herdr needed."""
     import re
+    import tempfile
 
     from acp import start_tool_call, update_agent_message_text, update_tool_call, update_user_message_text
     from acp.schema import AllowedOutcome, DeniedOutcome, RequestPermissionResponse
@@ -714,6 +746,39 @@ def _selfcheck() -> None:
             return "done"
         stop, a = await run(Pane(agent="gemini", on_prompt=settles))
         assert stop == "end_turn" and isinstance(a.reader, ScreenDiff), stop
+
+        class OmpDraft(Pane):
+            async def prompt(self, text):
+                self.sent.append(text)
+                self.screen = f"π > test\n╰─ {text}"
+                raise HerdrError("agent_prompt_stalled", "no change")
+
+            async def send_keys(self, *keys):
+                self.keys += keys
+                self.screen = ""
+                self.reader.push(*echo(self), update_agent_message_text("submitted once"), TURN_END)
+
+        pane = OmpDraft(agent="omp")
+        stop, a = await run(pane, footer="")
+        assert stop == "end_turn" and said(a) == ["submitted once"], (stop, said(a))
+        assert pane.sent == ["hi"] and pane.keys == ["enter"], (pane.sent, pane.keys)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = os.path.join(tmp, "reported.jsonl")
+            with open(transcript, "w"):
+                pass
+
+            class ReportingPane(Pane):
+                async def info(self):
+                    return {**await super().info(),
+                            "agent_session": {"agent": "omp", "kind": "path", "value": transcript}}
+
+            agent = PaneAgent(ReportingPane(agent="omp"))
+            await agent._pick_reader()
+            with open(transcript, "w") as f:
+                f.write('{"type":"message","message":{"role":"user","content":"reported session"}}\n')
+            ups = await agent.reader.poll()
+            assert ups[0].content.text == "reported session", ups
         print("main ok")
 
     asyncio.run(asyncio.wait_for(go(), 20))  # a broken case hangs a turn; fail it instead
