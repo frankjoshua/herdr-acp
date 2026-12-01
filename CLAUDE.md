@@ -1,9 +1,9 @@
 # herdr-acp — agent brief
 
 herdr-acp exposes a [Herdr](https://herdr.dev) pane as an
-[Agent Client Protocol](https://agentclientprotocol.com) agent over stdio. An ACP client spawns
-`herdr-acp --pane <id>`; prompts are typed into the pane, and everything the pane does streams
-back as `session/update`. The pane and the client are one shared session.
+[Agent Client Protocol](https://agentclientprotocol.com) agent over stdio. A client lists and
+loads running sessions, or spawns `herdr-acp --pane <id>` to attach to a fixed pane. Prompts
+are typed into the pane and its activity streams back as `session/update`.
 
 Ask the maintainer only for decisions that are genuinely theirs; otherwise make the routine
 call and record it in `NOTES.md` (decisions and their reasons, dated).
@@ -22,17 +22,15 @@ call and record it in `NOTES.md` (decisions and their reasons, dated).
   self-check per non-trivial piece of logic (`python -m herdr_acp.<module>`).
 
 ## Layout (`src/herdr_acp/`)
-- `transport.py` — Herdr's socket API: process (sees through a tmux client), send text/keys,
-  submit a prompt, select a list entry, read screen, wait for output, agent events.
-- `reader.py` — what happened in the pane, as ACP updates. Transcript discovery reads the agent
-  *process* (PID from Herdr): Claude's `<cfg>/sessions/<pid>.json` names the transcript; Codex and
-  Pi/OMP hold their session file open in `/proc/<pid>/fd`. Screen diff is the floor for a bare shell.
-  `parse_dialog` reads an approval/question dialog off the screen.
-- `main.py` — the ACP server: `initialize`, `session/new` (starts the tail), `session/prompt`
-  (type; the turn ends at the transcript's turn-end marker, a shell's return to its prompt, or
-  Herdr's settle for agents without a reader; a dialog becomes `session/request_permission` and
-  the choice is typed back), `session/cancel` (Escape). Reader is keyed on the agent PID and
-  re-picked when Herdr reports the pane's agent changed. No decision waits out a delay.
+- `transport.py` — Herdr's socket API: pane/workspace snapshot, process (sees through tmux),
+  send text/keys, submit a prompt, select a list entry, read screen, wait for output, agent events.
+- `reader.py` — convert live and replayed transcript records to ACP updates. Native loads use
+  Herdr's reported session path or ID; fixed panes discover the transcript via the agent process.
+  Screen diff is the floor for a bare shell. `parse_dialog` reads dialogs off the screen.
+- `main.py` — list active Herdr sessions and load by native ID; `session/new` still attaches to
+  a fixed `--pane`. Once attached, the bridge tails the transcript. `session/prompt` types into
+  the pane and waits for its turn end; dialogs become `session/request_permission`, and
+  `session/cancel` sends Escape. A native load never follows a different conversation in the pane.
 
 Self-checks: `python -m herdr_acp.reader`, `python -m herdr_acp.main --selfcheck`,
 `python tests/fakellm.py --selfcheck`, `python -m herdr_acp.transport <pane>`. Live:

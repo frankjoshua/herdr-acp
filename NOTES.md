@@ -3,6 +3,15 @@
 Design decisions and their reasons, dated. Buzz-specific notes live in the herdr-buzz repo.
 
 ## Decisions
+- **Discover live sessions through Herdr, not disk scans** (2026-11-30). `session.snapshot`
+  supplies the pane and workspace records together. ACP uses the native conversation ID so a
+  later load can find the new pane. An attached client stays on that transcript, refuses to type
+  if the pane no longer reports its ID, and never launches an agent. The fixed-pane `session/new`
+  path keeps its original behavior. T3's ACP client uses `loadSession` and
+  `sessionCapabilities.list`; it receives transcript updates before the load reply.
+  T3 Code v0.1.13 hides session discovery if its test `session/new` fails. Keep the
+  explicit error for attach-only connections; let T3 retain discovery capabilities from
+  `initialize` rather than inventing a session for its health check.
 - **Claude interruptions and OMP's approval box** (2026-11-30). Claude can return to its
   prompt after denying a tool without writing `turn_duration`; its timestamped user
   interruption record is an end marker too. OMP's options touch the command and footer
@@ -179,8 +188,8 @@ Design decisions and their reasons, dated. Buzz-specific notes live in the herdr
 - **Screen diff uses `difflib.SequenceMatcher`** on stripped lines; emits insert/replace lines.
   Good enough for shells; prompt-marker detection (ccgram shell_infra) only if this proves noisy.
 - **Sidechain (subagent) transcript entries are skipped.**
-- Unimplemented ACP methods (load_session, set_session_mode, …) fall through to the SDK's
-  method_not_found; buzz-acp is fine with that (`steering_supported=false`).
+- Unimplemented ACP methods (such as `session/set_mode`) fall through to the SDK's
+  `method_not_found`; buzz-acp is fine with that (`steering_supported=false`).
 
 ## Not yet done
 - `session/cancel` from a client is exercised live only through a dismissed permission request

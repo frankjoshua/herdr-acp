@@ -78,6 +78,11 @@ async def _call(method: str, params: dict, timeout: float | None = 10.0) -> dict
         writer.close()
 
 
+async def session_snapshot() -> dict:
+    """Panes and their workspace labels from the same Herdr snapshot."""
+    return (await _call("session.snapshot", {}))["snapshot"]
+
+
 class Herdr:
     def __init__(self, pane: str):
         self.pane = pane

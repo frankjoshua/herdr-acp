@@ -1,6 +1,6 @@
-"""ACP server: `herdr-acp --pane <id>` on stdio.
+"""ACP server: attach to a fixed Herdr pane or discover running sessions over stdio.
 
-The pane is a shared session: from `session/new` on, everything that happens in it (a human
+The pane is a shared session: once attached, everything that happens in it (a human
 typing, the agent's text and tool calls) streams to the client as `session/update`, whether or
 not a prompt is in flight. A prompt is typed into the pane. Its turn ends where the agent's own
 transcript records the end of a turn; an agent without a transcript reader ends it when Herdr
@@ -25,7 +25,17 @@ from acp import (
     tool_content,
 )
 from acp.exceptions import RequestError
-from acp.schema import Implementation, PermissionOption, ToolCallUpdate
+from acp.schema import (
+    AgentCapabilities,
+    Implementation,
+    ListSessionsResponse,
+    LoadSessionResponse,
+    PermissionOption,
+    SessionCapabilities,
+    SessionInfo,
+    SessionListCapabilities,
+    ToolCallUpdate,
+)
 
 from .reader import (
     DIALOG_HINT,
@@ -40,7 +50,7 @@ from .reader import (
     option_kind,
     parse_dialog,
 )
-from .transport import Herdr, HerdrError
+from .transport import Herdr, HerdrError, session_snapshot
 
 log = logging.getLogger("herdr-acp")
 KNOWN = ("claude", "codex", "omp", "pi")  # agents with a transcript reader; anything else gets the screen diff
@@ -53,9 +63,42 @@ KEY_TAKEN = 1.0
 PRESSES = 3
 
 
+def _native_id(pane: dict) -> str | None:
+    ref = pane.get("agent_session")
+    kind = pane.get("agent")
+    if not ref or kind not in KNOWN or ref["agent"] != kind:
+        return None
+    if ref["kind"] == "id":
+        return ref["value"]
+    if ref["kind"] == "path":
+        stem = os.path.splitext(os.path.basename(ref["value"]))[0]
+        if kind in ("omp", "pi"):
+            return stem.rsplit("_", 1)[-1]
+        return stem[-36:] if kind == "codex" and stem.startswith("rollout-") else stem
+    return None
+
+
+def _not_running(session_id: str) -> RequestError:
+    return RequestError(-32002, f"The agent for session {session_id} isn't running in herdr.")
+
+
+def _transcript_reader(kind, pid, path=None, session_id=None):
+    if kind == "claude":
+        path = path or claude_transcript_for(pid)
+        if session_id is not None and os.path.basename(path) != session_id + ".jsonl":
+            raise _not_running(session_id)
+        return ClaudeTranscript(path)
+    if kind == "codex":
+        return CodexRollout(pid, path, session_id=session_id)
+    return PiSession(pid, kind, path, session_id=session_id)
+
+
 class PaneAgent:
-    def __init__(self, transport, footer: str = ""):
-        self.transport, self.footer = transport, footer
+    def __init__(self, transport=None, footer: str = ""):
+        self.fixed = self.transport = transport
+        self.footer = footer
+        self.native = False  # a loaded session follows its transcript, not a replacement pane occupant
+        self.attaching = asyncio.Lock()
         self.conn = None
         self.session_id = None
         self.tasks = []  # the session's tail and Herdr-event follower
@@ -88,22 +131,87 @@ class PaneAgent:
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_info=Implementation(name="herdr-acp", version="0.0.1"),
+            agent_capabilities=AgentCapabilities(
+                load_session=True,
+                session_capabilities=SessionCapabilities(list=SessionListCapabilities()),
+            ),
         )
 
+    async def list_sessions(self, cwd: str | None = None, **kw):
+        snapshot = await session_snapshot()
+        workspaces = {w["workspace_id"]: w["label"] for w in snapshot["workspaces"]}
+        sessions = []
+        for pane in snapshot["panes"]:
+            if self.fixed is not None and pane["pane_id"] != self.fixed.pane:
+                continue
+            pane_cwd = pane.get("cwd") or pane.get("foreground_cwd")
+            if not pane_cwd or (cwd is not None and os.path.normpath(cwd) != os.path.normpath(pane_cwd)):
+                continue
+            if session_id := _native_id(pane):
+                sessions.append(SessionInfo(
+                    session_id=session_id, cwd=pane_cwd,
+                    title=pane.get("label") or workspaces.get(pane["workspace_id"]),
+                ))
+        return ListSessionsResponse(sessions=sessions)
+
+    async def load_session(self, cwd: str, session_id: str, **kw):
+        async with self.attaching:
+            if self.session_id is not None:
+                raise RequestError(-32600, "This herdr-acp connection already has an attached session.")
+            if self.fixed is not None:
+                transport = self.fixed
+            else:
+                panes = (await session_snapshot())["panes"]
+                pane = next((p for p in panes if _native_id(p) == session_id), None)
+                if pane is None:
+                    raise _not_running(session_id)
+                transport = Herdr(pane["pane_id"])
+            try:
+                info = await transport.info()
+                if _native_id(info) != session_id:
+                    raise _not_running(session_id)
+                pid, _ = await transport.process()
+                if not pid:
+                    raise _not_running(session_id)
+                ref = info["agent_session"]
+                path = ref["value"] if ref["kind"] == "path" else None
+                reader = _transcript_reader(info["agent"], pid, path, session_id)
+            except (FileNotFoundError, HerdrError) as e:
+                raise _not_running(session_id) from e
+            for update in reader.replay():
+                if not isinstance(update, Mark):
+                    await self._emit(session_id, update)
+            self.transport, self.session_id, self.native = transport, session_id, True
+            self.reader, self.pid, self.agent = reader, pid, info["agent"]
+            self._start_following(replayed=True)
+            return LoadSessionResponse()
+
     async def new_session(self, cwd: str, **kw):
-        self.agent = (await self.transport.info()).get("agent")  # also fails fast if the pane is gone
-        self.session_id = str(uuid.uuid4())
+        if self.fixed is None:
+            raise RequestError(-32600, "herdr-acp attaches to running panes; start the agent in herdr or rostr, "
+                               "then use List sessions.")
+        async with self.attaching:
+            if self.native:
+                raise RequestError(-32600, "This herdr-acp connection already has an attached session.")
+            self.agent = (await self.transport.info()).get("agent")  # fails fast if the pane is gone
+            self.session_id = str(uuid.uuid4())
+            self._start_following()
+            return NewSessionResponse(session_id=self.session_id)
+
+    def _start_following(self, *, replayed: bool = False):
         for t in self.tasks:
             t.cancel()
-        self.tasks = [asyncio.create_task(self._tail()), asyncio.create_task(self._follow())]
-        return NewSessionResponse(session_id=self.session_id)
+        self.tasks = [asyncio.create_task(self._tail(replayed)), asyncio.create_task(self._follow())]
 
     async def cancel(self, session_id: str, **kw):
+        if session_id != self.session_id:
+            return
         if self.cancelled:
             return  # already cancelled (e.g. via a cancelled permission request): a second Esc opens Claude's rewind
         self.cancelled = True
         try:
-            await self.transport.send_keys("esc")
+            if not self.native or _native_id(await self.transport.info()) == session_id:
+                await self.transport.send_keys("esc")
         except Exception as e:  # best effort, like _tail
             log.warning("cancel: %s", e)
         await self._notify()
@@ -136,15 +244,9 @@ class PaneAgent:
                 return
         if self.reader and pid == self.pid and (kind or isinstance(self.reader, ScreenDiff)):
             return
-        if kind == "claude" and pid:
-            reader = ClaudeTranscript(claude_transcript_for(pid))
-            log.info("tailing claude transcript %s", reader.path)
-        elif kind == "codex" and pid:
-            reader = CodexRollout(pid)
-            log.info("tailing codex rollout %s", reader.path)
-        elif kind in ("omp", "pi") and pid:
-            reader = PiSession(pid, kind)
-            log.info("tailing %s session %s", kind, reader.path)
+        if kind and pid:
+            reader = _transcript_reader(kind, pid)
+            log.info("tailing %s transcript %s", kind, reader.path)
         elif isinstance(self.reader, ScreenDiff):
             reader = self.reader
         else:
@@ -155,7 +257,7 @@ class PaneAgent:
     async def _pump(self) -> None:
         """Read what the reader has now and stream it."""
         async with self.pumping:
-            if self.reader is None or self.repick:  # a failed pick (agent still starting) is retried next pass
+            if not self.native and (self.reader is None or self.repick):
                 await self._pick_reader()
                 self.repick = False
             ups = await self.reader.poll()
@@ -172,17 +274,22 @@ class PaneAgent:
                     self.results += 1
                 if u.session_update == "user_message_chunk" and u.content.text.strip() in self.recent_prompts:
                     continue
-                await self.conn.session_update(self.session_id, u)
-                if u.session_update == "tool_call":
-                    self.open_tool = u.tool_call_id
-                elif u.session_update == "tool_call_update" and u.status in ("completed", "failed") \
-                        and u.tool_call_id == self.open_tool:
-                    self.open_tool = None
+                await self._emit(self.session_id, u)
         if ups:
             await self._notify()
 
-    async def _tail(self) -> None:
+    async def _emit(self, session_id, update):
+        await self.conn.session_update(session_id, update)
+        if update.session_update == "tool_call":
+            self.open_tool = update.tool_call_id
+        elif update.session_update == "tool_call_update" and update.status in ("completed", "failed") \
+                and update.tool_call_id == self.open_tool:
+            self.open_tool = None
+
+    async def _tail(self, replayed: bool) -> None:
         """Stream whatever happens in the pane, every POLL."""
+        if replayed:
+            await asyncio.sleep(POLL)  # let the load reply go out before the next tail poll
         while True:
             try:
                 await self._pump()
@@ -216,11 +323,15 @@ class PaneAgent:
                 return
 
     async def prompt(self, session_id: str, prompt: list, **kw):
+        if session_id != self.session_id:
+            raise RequestError(-32002, "This herdr-acp connection is not attached to that session.")
         text = "\n".join(b.text for b in prompt if getattr(b, "type", None) == "text")
         if self.footer:
             text += "\n\n" + self.footer
         self.cancelled = self.dismissed = False
         info = await self.transport.info()
+        if self.native and _native_id(info) != session_id:
+            raise _not_running(session_id)
         self.agent, self.herdr_status, self.repick = info.get("agent"), info.get("agent_status"), True
         if open_dialog := parse_dialog(await self.transport.read_visible()):  # typing now would land in it
             raise RequestError.invalid_request({"reason": "the pane is waiting on a dialog", "dialog": open_dialog.question})
@@ -431,14 +542,14 @@ class PaneAgent:
 
 def main() -> None:
     ap = argparse.ArgumentParser(prog="herdr-acp")
-    ap.add_argument("--pane", required=True, help="Herdr pane id, e.g. wV:p9")
+    ap.add_argument("--pane", help="fix this connection to a Herdr pane id, e.g. wV:p9")
     ap.add_argument("--footer", default=os.environ.get("HERDR_ACP_FOOTER", ""),
                     help="text appended to every prompt (env HERDR_ACP_FOOTER); clients use it for reply instructions")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(stream=sys.stderr, level=logging.DEBUG if a.verbose else logging.INFO,
                         format="herdr-acp %(levelname)s %(message)s")
-    asyncio.run(run_agent(PaneAgent(Herdr(a.pane), a.footer)))
+    asyncio.run(run_agent(PaneAgent(Herdr(a.pane) if a.pane else None, a.footer)))
 
 
 def _selfcheck() -> None:
