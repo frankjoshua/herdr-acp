@@ -264,7 +264,9 @@ class PaneAgent:
                 if e.code != "agent_prompt_stalled":
                     raise
                 await self._pump()
-                stalled = True
+                if self.agent == "omp" and self.starts == starts:
+                    await self._enter_omp_draft(text, starts)
+                stalled = self.starts == starts
             finally:
                 await self._notify()
 
@@ -371,6 +373,22 @@ class PaneAgent:
         finally:
             req.cancel()
             gone.cancel()
+
+    async def _enter_omp_draft(self, text: str, starts: int) -> None:
+        """After Herdr stalls, press Enter only while OMP still shows the typed draft."""
+        last_line = text.strip().rsplit("\n", 1)[-1]
+        for _ in range(PRESSES - 1):
+            screen = await self.transport.read_visible()
+            bottom = next((r.strip() for r in reversed(screen.splitlines()) if r.strip()), "")
+            if self.starts > starts or not last_line or bottom != f"╰─ {last_line}" or parse_dialog(screen):
+                return
+            log.info("OMP still shows the unsent prompt; pressing Enter again")
+            await self.transport.send_keys("enter")
+            try:
+                await asyncio.wait_for(self._until(lambda: self.starts > starts), KEY_TAKEN)
+                return
+            except asyncio.TimeoutError:
+                await self._pump()
 
     async def _type(self, text: str, starts: int) -> None:
         """Type a prompt and Enter, then confirm the agent took it: its transcript records the user
@@ -728,6 +746,23 @@ def _selfcheck() -> None:
             return "done"
         stop, a = await run(Pane(agent="gemini", on_prompt=settles))
         assert stop == "end_turn" and isinstance(a.reader, ScreenDiff), stop
+
+        class OmpDraft(Pane):
+            async def prompt(self, text):
+                self.sent.append(text)
+                self.screen = f"π > test\n╰─ {text}"
+                raise HerdrError("agent_prompt_stalled", "no change")
+
+            async def send_keys(self, *keys):
+                self.keys += keys
+                self.screen = ""
+                self.reader.push(*echo(self), update_agent_message_text("submitted once"), TURN_END)
+
+        pane = OmpDraft(agent="omp")
+        stop, a = await run(pane, footer="")
+        assert stop == "end_turn" and said(a) == ["submitted once"], (stop, said(a))
+        assert pane.sent == ["hi"] and pane.keys == ["enter"], (pane.sent, pane.keys)
+
         with tempfile.TemporaryDirectory() as tmp:
             transcript = os.path.join(tmp, "reported.jsonl")
             with open(transcript, "w"):
