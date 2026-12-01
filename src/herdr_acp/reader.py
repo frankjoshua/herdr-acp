@@ -111,6 +111,12 @@ def updates_from_entry(entry: dict) -> list:
     if kind == "system" and entry.get("subtype") == "turn_duration":  # Claude closes every turn with it
         return [Mark("end", entry.get("timestamp") or "")]
     content = (entry.get("message") or {}).get("content")
+    if kind == "user" and isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "text"
+        and b.get("text") in ("[Request interrupted by user]", "[Request interrupted by user for tool use]")
+        for b in content
+    ):
+        return [Mark("end", entry.get("timestamp") or "")]  # Claude can omit turn_duration on interruption
     if kind == "user" and isinstance(content, str):  # a human typed in the pane
         text = content.strip()
         # skip slash-command wrappers (<command-name>…) and interruption markers
@@ -448,21 +454,25 @@ def _navigated(rows: list[str]) -> tuple[int, list[str], int, list[str]] | None:
     if hint is None:
         return None
     end = hint
-    while end > 0 and not rows[end - 1].strip():
+    while end > 0 and not rows[end - 1].strip().strip(FRAME):
         end -= 1
-    start = end
-    while start > 0 and rows[start - 1].strip():
-        start -= 1
-    opts = rows[start:end]
-    cursors = [i for i, o in enumerate(opts) if o.lstrip()[:1] in CURSOR]
-    if len(opts) < 2 or len(cursors) != 1:
+    cursor = next((i for i in range(end - 1, -1, -1) if rows[i].lstrip()[:1] in CURSOR
+                   and rows[i].strip()), None)
+    if cursor is None:
         return None
-    marked = opts[cursors[0]]
+    marked = rows[cursor]
     col = len(marked) - len(marked.lstrip()[1:].lstrip())
-    if any(len(o) - len(o.lstrip()) != col for i, o in enumerate(opts) if i != cursors[0]):
+
+    def aligned(row):
+        return bool(row.strip()) and len(row) - len(row.lstrip()) == col
+
+    start = cursor
+    while start > 0 and aligned(rows[start - 1]):
+        start -= 1
+    if not all(aligned(row) for row in rows[cursor + 1:end]) or end - start < 2:
         return None
-    labels = [o.strip().lstrip(CURSOR).strip() for o in opts]
-    return start, labels, cursors[0], labels
+    labels = [o.strip().lstrip(CURSOR).strip() for o in rows[start:end]]
+    return start, labels, cursor - start, labels
 
 
 def parse_dialog(screen: str) -> Dialog | None:
@@ -551,11 +561,11 @@ def _selfcheck() -> None:
         assert [u.content.text for u in await r.poll()] == ["done"]
         append(path, "{not json\n", text("after"))
         assert [u.content.text for u in await r.poll()] == ["after"]
-        # every turn ends with turn_duration, also an interrupted one; a subagent's doesn't count
-        append(path, {"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}},
+        append(path, {"type": "user", "timestamp": "T1",
+                      "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}},
                {"type": "system", "subtype": "turn_duration", "isSidechain": True},
                {"type": "system", "subtype": "turn_duration"})
-        assert await r.poll() == [TURN_END]
+        assert await r.poll() == [Mark("end", "T1"), TURN_END]
         # Marks carry the entry's timestamp: the turn's order comes from them
         assert updates_from_entry({"type": "system", "subtype": "turn_duration", "timestamp": "T2"}) == [Mark("end", "T2")]
         assert updates_from_entry({"type": "user", "timestamp": "T1", "message": {"content": "hi"}})[1] == Mark("user", "T1")
@@ -660,6 +670,12 @@ def _selfcheck() -> None:
     assert d[:4] == ("Allow tool: bash", ["Approve", "Deny"], 0, "Allow tool: bash\nCommand: touch /tmp/x"), d
     moved = omp.replace("\uf054 Approve", "  Approve").replace("│    Deny", "│  \uf054 Deny")
     assert re.search(cursor_on(d, 1), moved, re.M) and not re.search(cursor_on(d, 1), omp, re.M)
+    omp_box = ("╭─ Allow tool: bash ─────────╮\n│ Command: touch /tmp/x      │\n"
+               "│ ❯ Approve                  │\n│   Approve for this session │\n│   Deny                     │\n"
+               "├────────────────────────────┤\n│ ↑/↓ choose · ⏎ select      │\n╰────────────────────────────╯")
+    d = parse_dialog(omp_box)
+    assert d[:4] == ("Allow tool: bash", ["Approve", "Approve for this session", "Deny"], 0,
+                     "Allow tool: bash\nCommand: touch /tmp/x"), d
     claude = ("● Creating the marker file\n  ⎿  $ touch /tmp/x\n────────────────────\n Bash command\n\n"  # Claude 2.1.285
               " Tip: auto mode handles these prompts for you — choose \"switch to auto mode\" below\n\n"
               "   touch /tmp/x\n   Create the marker file\n\n Do you want to proceed?\n ❯ 1. Yes\n"

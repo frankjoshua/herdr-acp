@@ -3,6 +3,11 @@
 Design decisions and their reasons, dated. Buzz-specific notes live in the herdr-buzz repo.
 
 ## Decisions
+- **Claude interruptions and OMP's approval box** (2026-11-30). Claude can return to its
+  prompt after denying a tool without writing `turn_duration`; its timestamped user
+  interruption record is an end marker too. OMP's options touch the command and footer
+  separator, so the cursor column delimits the options rather than blank lines alone.
+  The private OMP fixture completes the update-preference setup step without checking for updates.
 - **Everything reaches `main` by auto-merged PR** (2026-10-01). A ruleset on the default branch
   requires a PR and green `agents` + `scan` checks, with no bypass, and the maintainer chose
   that his own pushes wait too. `.github/workflows/automerge.yml` opens a PR for any pushed
