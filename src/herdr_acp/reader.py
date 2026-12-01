@@ -304,8 +304,10 @@ def pi_session(cwd: str, sessions_dir: str, newer_than: float = 0.0) -> str | No
 
 
 def _is_pi_session(path: str) -> bool:
-    """A session file; OMP also holds side files (`__advisor.scribe.jsonl`) under the session's dir."""
-    return "/sessions/" in path and path.endswith(".jsonl") and not os.path.basename(path).startswith("__")
+    """Only the root session, not a subagent transcript one directory deeper."""
+    _, sessions, relative = path.rpartition("/sessions/")
+    return bool(sessions) and relative.count("/") == 1 and relative.endswith(".jsonl") \
+        and not os.path.basename(relative).startswith("__")
 
 
 def pi_session_for(pid: int, kind: str) -> str | None:
@@ -646,6 +648,7 @@ def _selfcheck() -> None:
     assert ups[4].title == "bash: pwd" and ups[4].kind == "execute" and ups[5].content[0].content.text == "/work\n"
     # OMP holds advisor side files open next to the session; they are not the session
     assert _is_pi_session("/h/.omp/agent/sessions/-w/2026_x.jsonl")
+    assert not _is_pi_session("/h/.omp/agent/sessions/-w/2026_x/RostrSleepReview.jsonl")
     assert not _is_pi_session("/h/.omp/agent/sessions/-w/2026_x/__advisor.scribe.jsonl")
     # dialogs, as `herdr pane read` shows them in a 44-column pane
     codex = ("\n\n  Would you like to run the following com\n\n  Environment: local\n\n  Reason: Allow creating\n"

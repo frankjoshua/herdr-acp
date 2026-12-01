@@ -121,6 +121,19 @@ class PaneAgent:
         pid, name = await self.transport.process()
         # Herdr may not detect an agent it can't see (e.g. codex inside tmux); the process name will.
         kind = next((k for k in (self.agent, name) if k in KNOWN), None)
+        if kind in ("pi", "omp") and pid:
+            ref = (await self.transport.info()).get("agent_session") or {}
+            if (ref.get("agent") == kind and ref.get("kind") == "path"
+                    and os.path.isfile(path := ref["value"])):
+                if pid == self.pid and isinstance(self.reader, PiSession):
+                    if self.reader.path == path:
+                        return
+                    if self.reader.path is None:
+                        self.reader.path = path  # first discovery must read records already written
+                        return
+                self.reader, self.pid = PiSession(pid, kind, path), pid
+                log.info("tailing reported %s session %s", kind, self.reader.path)
+                return
         if self.reader and pid == self.pid and (kind or isinstance(self.reader, ScreenDiff)):
             return
         if kind == "claude" and pid:
@@ -413,6 +426,7 @@ def main() -> None:
 def _selfcheck() -> None:
     """Turn ends and dialog answering against a scripted pane; no Herdr needed."""
     import re
+    import tempfile
 
     from acp import start_tool_call, update_agent_message_text, update_tool_call, update_user_message_text
     from acp.schema import AllowedOutcome, DeniedOutcome, RequestPermissionResponse
@@ -714,6 +728,22 @@ def _selfcheck() -> None:
             return "done"
         stop, a = await run(Pane(agent="gemini", on_prompt=settles))
         assert stop == "end_turn" and isinstance(a.reader, ScreenDiff), stop
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = os.path.join(tmp, "reported.jsonl")
+            with open(transcript, "w"):
+                pass
+
+            class ReportingPane(Pane):
+                async def info(self):
+                    return {**await super().info(),
+                            "agent_session": {"agent": "omp", "kind": "path", "value": transcript}}
+
+            agent = PaneAgent(ReportingPane(agent="omp"))
+            await agent._pick_reader()
+            with open(transcript, "w") as f:
+                f.write('{"type":"message","message":{"role":"user","content":"reported session"}}\n')
+            ups = await agent.reader.poll()
+            assert ups[0].content.text == "reported session", ups
         print("main ok")
 
     asyncio.run(asyncio.wait_for(go(), 20))  # a broken case hangs a turn; fail it instead

@@ -214,7 +214,8 @@ trust_level = "trusted"
 
 def setup_omp(root: Path, url: str) -> tuple[dict, list]:
     (root / "omp").mkdir()
-    (root / "omp" / "config.yml").write_text("setupVersion: 3\nstartup:\n  checkUpdate: false\n")
+    # Herdr can detect the agent while OMP's welcome screen is still handling the first key.
+    (root / "omp" / "config.yml").write_text("setupVersion: 3\nstartup:\n  quiet: true\n  checkUpdate: false\n")
     (root / "omp" / "models.yml").write_text(f"""providers:
   hacp:
     baseUrl: {url}
