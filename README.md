@@ -28,16 +28,32 @@ python3 -m venv .venv && .venv/bin/pip install -e .      # needs a running Herdr
 .venv/bin/herdr-acp --pane <pane-id>                     # speaks ACP on stdin/stdout
 ```
 
+## Open a running session
+
+Run `herdr-acp` with no arguments to discover live Claude, Codex, Pi, and OMP sessions on the
+Herdr server. A pane must report its native session via a
+[Herdr integration](https://herdr.dev/tui/docs/integrations/); shells and stopped agents are
+not listed. `session/list` can filter by project directory. `session/load` looks up the current
+pane by native session ID, replays the transcript since the last compaction, and follows new
+activity. Reopening the same session finds it even if the agent was restarted in a different pane.
+The bridge never starts an agent and ignores `mcpServers` sent by a client.
+
+In [T3 Code](https://github.com/pingdotgg/t3code/blob/main/docs/user/providers-acp.md), add a
+**Local ACP command** with the absolute path to `herdr-acp`. T3 Code v0.1.13 issues a test
+`session/new` and hides **List sessions** if it fails, so select a fixed pane by adding `--pane`
+and its pane ID as two literal arguments. Then choose the pane's project, list sessions, and
+import it. A single provider for all running panes requires T3 to accept an attach-only agent.
+Start new agents in Herdr or rostr first. Use `--pane` for shells and existing Buzz setups too.
+
 ## Layers (`src/herdr_acp/`)
-- **transport.py** — Herdr's socket API: send text and keys, submit a prompt, pick a list entry
-  once the cursor is on it, read the screen, wait for screen output, pane process, agent events.
-- **reader.py** — what happened in the pane. Claude, Codex, and Pi/OMP transcripts are found from
-  the agent's own process (Claude's per-PID session file, the open session file for Codex and Pi),
-  so no hooks or config are needed in the agent. Screen diff is the floor for a bare shell.
-  `parse_dialog` reads the approval/question dialog off the screen (Claude, Codex, OMP).
-- **main.py** — the ACP server. Turn = prompt → stream → the transcript's turn end →
-  `end_turn`; a dialog on screen goes to the client while the turn runs. The tail runs for the
-  whole session, not just during turns.
+- **transport.py** — Herdr's socket API: list panes and workspaces, send text and keys, submit a
+  prompt, pick a list entry once the cursor is on it, read the screen and watch agent events.
+- **reader.py** — replay and follow transcripts. The bridge uses the reported session reference
+  for native loads and the agent process for fixed panes. Screen diff is the fallback for a
+  bare shell. `parse_dialog` reads approval and question dialogs off the screen.
+- **main.py** — the ACP server. List or load running sessions, or attach to a fixed pane. A turn
+  ends at the transcript's turn-end marker; a dialog on screen goes to the client while the turn
+  runs. The reader tails the pane for the whole session, not just during turns.
 
 Flags: `--footer` / `HERDR_ACP_FOOTER` (text appended to every prompt).
 
@@ -55,6 +71,8 @@ login and no tokens, and leaves your agent configs alone. Scenarios:
   a turn after the dismissal.
 - Pi, which never asks: a tool that runs unasked.
 - Built-in slash commands, per agent.
+- OMP: list and load a live session, prompt from two connections, then reopen the session after
+  moving it to a new pane.
 - The shell: an echo, a silent command and a builtin.
 
 It takes about 30s. CI runs it daily on the latest agents and Herdr

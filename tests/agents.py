@@ -96,16 +96,17 @@ class Herdr:
 class Client:
     """One herdr-acp process on one pane: one shared session for every scenario of that pane."""
 
-    def __init__(self, herdr: Herdr, pane: str, log: Path):
+    def __init__(self, herdr: Herdr, pane: str | None, log: Path):
         env = {**herdr.env, "PYTHONUNBUFFERED": "1"}
-        self.proc = subprocess.Popen([sys.executable, "-m", "herdr_acp.main", "--pane", pane, "-v"], env=env,
+        args = ["--pane", pane] if pane else []
+        self.proc = subprocess.Popen([sys.executable, "-m", "herdr_acp.main", *args, "-v"], env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "w"), text=True,
                                      cwd=Path(__file__).resolve().parent.parent / "src")
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         self.next_id, self.updates = 1, []
-        self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
-        self.session = self.call("session/new", {"cwd": "/tmp", "mcpServers": []})["sessionId"]
+        self.capabilities = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})["agentCapabilities"]
+        self.session = self.call("session/new", {"cwd": "/tmp", "mcpServers": []})["sessionId"] if pane else None
 
     def _read(self):
         for line in self.proc.stdout:
@@ -123,7 +124,7 @@ class Client:
             self.asked.append(m["params"])
             self._send({"id": m["id"], "result": {"outcome": answer(m["params"]["options"])}})
 
-    def call(self, method: str, params: dict, answer=None, limit: float = TURN_LIMIT) -> dict:
+    def call(self, method: str, params: dict, answer=None, limit: float = TURN_LIMIT, *, error=None) -> dict:
         i, self.next_id, self.asked = self.next_id, self.next_id + 1, []
         self._send({"id": i, "method": method, "params": params})
         deadline = time.monotonic() + limit
@@ -134,6 +135,9 @@ class Client:
                 raise Failed(f"{method}: no answer within {limit:.0f}s")
             check(m is not None, f"{method}: herdr-acp exited")
             if m.get("id") == i and "method" not in m:
+                if error is not None:
+                    check(error in m.get("error", {}).get("message", ""), f"{method}: expected {error!r}, got {m}")
+                    return m["error"]
                 check("error" not in m, f"{method}: {m.get('error')}")
                 return m["result"]
             self._handle(m, answer or (lambda opts: {"outcome": "cancelled"}))
@@ -210,6 +214,16 @@ trust_level = "trusted"
 """)
     return {"CODEX_HOME": str(root / "codex"), "HACP_FAKE_KEY": "fake"}, \
         ["--ask-for-approval", "on-request", "--sandbox", "read-only"]
+
+
+def install_omp_integration(herdr: Herdr, home: Path, agent_dir: Path) -> None:
+    env = {**herdr.env, "HOME": str(home)}
+    for name in ("PI_CODING_AGENT_DIR", "PI_CONFIG_DIR"):
+        env.pop(name, None)  # Herdr refuses to install OMP over a shared Pi extension directory
+    extensions = home / ".omp" / "agent" / "extensions"
+    extensions.mkdir(parents=True)
+    subprocess.run(["herdr", "integration", "install", "omp"], env=env, check=True, capture_output=True)
+    shutil.copytree(extensions, agent_dir / "extensions")
 
 
 def setup_omp(root: Path, url: str) -> tuple[dict, list]:
@@ -329,6 +343,8 @@ def slash(command: str):
         (or, for an agent Herdr doesn't track, the transcript staying silent)."""
         stop, _, _ = c.prompt(command)
         check(stop == "end_turn", f"stop reason {stop}")
+        if command == "/session" and "Session Info" in h.screen(pane):
+            h.cli("agent", "send-keys", pane, "esc")
     return scenario
 
 
@@ -372,6 +388,74 @@ def shell_builtin(c, work, h, pane):
     check(stop == "end_turn", f"stop {stop}")
 
 
+def native_sessions(c, work, h, pane):
+    def wait_for_pane(pane_id, ready):
+        deadline = time.monotonic() + 5
+        while True:
+            info = h.cli("pane", "get", pane_id)["pane"]
+            if ready(info):
+                return info
+            check(time.monotonic() < deadline, f"pane {pane_id} did not report the expected session: {info}")
+            time.sleep(0.1)
+
+    stop, ups, _ = c.prompt("HACP-SAY seed before attach")
+    check(stop == "end_turn" and "seed before attach" in said(ups), f"seed not streamed: {said(ups)}")
+    ref = wait_for_pane(pane, lambda info: info.get("agent_session"))["agent_session"]
+    path = Path(ref["value"])
+    with path.open() as f:
+        header = next(row for row in map(json.loads, f) if row.get("type") == "session")
+    sid = header["id"]
+    cwd = str(work)
+    mcp = [{"name": "unused-mcp", "command": "/no-such-hacp-mcp", "args": [], "env": []}]
+    load = {"cwd": cwd, "sessionId": sid, "mcpServers": mcp, "additionalDirectories": ["/tmp"]}
+    peer = Client(h, None, work.parent / "load-bridge.log")
+    try:
+        caps = peer.capabilities
+        check(caps.get("loadSession") is True and caps["sessionCapabilities"].get("list") == {}, f"capabilities: {caps}")
+        listed = peer.call("session/list", {"cwd": cwd})["sessions"]
+        check(listed == [{"cwd": cwd, "sessionId": sid, "title": "omp"}], f"sessions: {listed}")
+        check(listed[0] in peer.call("session/list", {})["sessions"], "unfiltered list lost the session")
+        check(peer.call("session/list", {"cwd": str(work.parent)})["sessions"] == [], "cwd filter leaked a session")
+        peer.call("session/new", {"cwd": cwd, "mcpServers": mcp}, error="then use List sessions")
+        peer.call("session/load", load)
+        peer.session = sid
+        check("seed before attach" in said(peer.updates), "load response came before replay")
+        for sender, observer, marker in ((peer, c, "reply to load client"), (c, peer, "reply to fixed client")):
+            stop, ups, _ = sender.prompt(f"HACP-SAY {marker}")
+            check(stop == "end_turn" and said(ups) == [marker], f"prompt: {stop}, {said(ups)}")
+            observed = observer.wait_for(lambda updates: marker in said(updates))
+            check(f"HACP-SAY {marker}" in said(observed, "user_message_chunk"), "other client's prompt not streamed")
+
+        h.cli("agent", "send-keys", pane, "ctrl+d")
+        wait_for_pane(pane, lambda info: not info.get("agent") and not info.get("agent_session"))
+        check(peer.call("session/list", {"cwd": cwd})["sessions"] == [], "stopped pane still listed")
+        peer.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "not a shell command"}]},
+                  error="isn't running in herdr")
+    finally:
+        peer.close()
+
+    peer = Client(h, None, work.parent / "reload-bridge.log")
+    try:
+        peer.call("session/load", load, error="isn't running in herdr")
+        other = h.cli("workspace", "create", "--cwd", cwd, "--label", "relocated", "--no-focus",
+                      "--env", f"HOME={work.parent / 'home'}", "--env", f"PI_CODING_AGENT_DIR={work.parent / 'omp'}")
+        new_pane = other["root_pane"]["pane_id"]
+        check(new_pane != pane, "test did not move the session")
+        h.cli("pane", "rename", new_pane, "New pane label")
+        h.cli("agent", "start", "omp-relocated", "--kind", "omp", "--pane", new_pane,
+              "--", "--model", "hacp/hacp-fake", f"--resume={path}")
+        wait_for_pane(new_pane, lambda info: info.get("agent_session", {}).get("value") == str(path))
+        listed = peer.call("session/list", {"cwd": cwd})["sessions"]
+        check(listed == [{"cwd": cwd, "sessionId": sid, "title": "New pane label"}], f"relocated sessions: {listed}")
+        peer.call("session/load", load)
+        peer.session = sid
+        check("reply to fixed client" in said(peer.updates), "relocated load did not replay the old conversation")
+        stop, ups, _ = peer.prompt("HACP-SAY reply from relocated pane")
+        check(stop == "end_turn" and said(ups) == ["reply from relocated pane"], f"relocated prompt: {stop}, {said(ups)}")
+    finally:
+        peer.close()
+
+
 SHELL_SCENARIOS = [("echo", shell_echo), ("silent", shell_silent), ("builtin", shell_builtin)]
 
 
@@ -390,6 +474,8 @@ def scenarios(name: str) -> list:
         out.append(("human", human))
     if p.get("slash"):
         out.append(("slash", slash(p["slash"])))
+    if name == "omp":
+        out.append(("native-sessions", native_sessions))
     return out
 
 
@@ -412,6 +498,8 @@ def _run_pane(name: str, h: Herdr, url: str, root: Path, only: str | None, rows:
     p = PANES[name]
     env, args = p["setup"](root / name, url) if p else ({}, [])
     env = {"HOME": str(home), **env}
+    if name == "omp":
+        install_omp_integration(h, home, root / name / "omp")
     flags = [x for k, v in env.items() for x in ("--env", f"{k}={v}")]
     pane = None
     try:

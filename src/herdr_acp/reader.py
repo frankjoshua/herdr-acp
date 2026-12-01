@@ -147,39 +147,52 @@ def updates_from_entry(entry: dict) -> list:
     return out
 
 
-def _new_lines(path: str, offset: int) -> list[bytes]:
-    """Complete lines appended since `offset`; a torn trailing line waits for the next poll."""
-    with open(path, "rb") as f:
-        f.seek(offset)
-        data = f.read()
-    if not data.endswith(b"\n"):
-        data = data[: data.rfind(b"\n") + 1]
-    return data.splitlines(keepends=True)
-
-
-def _parse_lines(path: str, lines: list[bytes], offset: int, to_updates) -> tuple[list, int]:
-    out = []
-    for line in lines:
+class _Transcript:
+    def __init__(self, path, to_updates, compaction: str):
+        self.path, self.to_updates, self.compaction = path, to_updates, compaction
         try:
-            out.extend(to_updates(json.loads(line.decode("utf-8", "replace"))))
-        except Exception as e:  # one bad line (torn json, odd shape) must not cost the rest
-            log.warning("transcript %s: skipped line: %r", path, e)
-        offset += len(line)
-    return out, offset
+            self.offset = os.path.getsize(path) if path else 0
+        except FileNotFoundError:  # some agents report the path before their first turn
+            self.offset = 0
 
+    def _read(self, offset: int, *, replay: bool = False) -> list:
+        out = []
+        if self.path:
+            try:
+                with open(self.path, "rb") as f:
+                    f.seek(offset)
+                    for line in f:
+                        if not line.endswith(b"\n"):
+                            break  # the trailing record isn't complete; leave it to the next poll
+                        offset += len(line)
+                        try:
+                            entry = json.loads(line.decode("utf-8", "replace"))
+                            if replay and not entry.get("isSidechain"):
+                                kind = entry.get("subtype") if entry.get("type") == "system" else entry.get("type")
+                                if kind == self.compaction:
+                                    out.clear()
+                                    continue
+                            out.extend(self.to_updates(entry))
+                        except Exception as e:  # one malformed record must not cost the rest
+                            log.warning("transcript %s: skipped line: %r", self.path, e)
+            except FileNotFoundError:
+                pass
+        self.offset = offset
+        return out
 
-class ClaudeTranscript:
-    """Tail one known transcript file. It may not exist yet (Claude creates it on the first turn)."""
-
-    def __init__(self, path: str):
-        self.path = path
-        self.offset = os.path.getsize(path) if os.path.exists(path) else 0
+    def replay(self) -> list:
+        """Replay from the last compaction and leave the tail at the last complete record."""
+        return self._read(0, replay=True)
 
     async def poll(self) -> list:
-        if not os.path.exists(self.path):
-            return []
-        out, self.offset = _parse_lines(self.path, _new_lines(self.path, self.offset), self.offset, updates_from_entry)
-        return out
+        return self._read(self.offset)
+
+
+class ClaudeTranscript(_Transcript):
+    """Tail the transcript Claude creates on its first turn."""
+
+    def __init__(self, path: str):
+        super().__init__(path, updates_from_entry, "compact_boundary")
 
 
 # ---- Codex: <CODEX_HOME>/sessions/YYYY/MM/DD/rollout-*.jsonl ---------------------------------
@@ -251,25 +264,25 @@ def _is_rollout(path: str) -> bool:
     return "/sessions/" in path and os.path.basename(path).startswith("rollout-") and path.endswith(".jsonl")
 
 
-def codex_rollout_for(pid: int) -> str | None:
+def codex_rollout_for(pid: int, session_id: str | None = None) -> str | None:
     p = proc_info(pid)
-    return next(filter(_is_rollout, p["fds"]), None) \
-        or codex_rollout(p["cwd"], p["env"].get("CODEX_HOME") or os.path.expanduser("~/.codex"), p["started"])
+    home = p["env"].get("CODEX_HOME") or os.path.join(p["env"].get("HOME") or os.path.expanduser("~"), ".codex")
+    if session_id is not None:
+        suffix = f"-{session_id}.jsonl"
+        return next((f for f in p["fds"] if _is_rollout(f) and f.endswith(suffix)), None) \
+            or next(glob.iglob(f"{glob.escape(home)}/sessions/*/*/*/rollout-*-{glob.escape(session_id)}.jsonl"), None)
+    return next(filter(_is_rollout, p["fds"]), None) or codex_rollout(p["cwd"], home, p["started"])
 
 
-class CodexRollout:
-    def __init__(self, pid: int, path: str | None = None):
-        self.pid = pid
-        self.path = path or codex_rollout_for(pid)  # None until Codex creates its rollout
-        self.offset = os.path.getsize(self.path) if self.path else 0
+class CodexRollout(_Transcript):
+    def __init__(self, pid: int, path: str | None = None, *, session_id: str | None = None):
+        self.pid, self.session_id = pid, session_id
+        super().__init__(path or codex_rollout_for(pid, session_id), codex_updates, "compacted")
 
     async def poll(self) -> list:
-        if not self.path:  # created at the first turn; full discovery costs ~1ms
-            self.path, self.offset = codex_rollout_for(self.pid), 0
-        if not self.path:
-            return []
-        out, self.offset = _parse_lines(self.path, _new_lines(self.path, self.offset), self.offset, codex_updates)
-        return out
+        if not self.path:  # created at the first turn
+            self.path = codex_rollout_for(self.pid, self.session_id)
+        return await super().poll()
 
 
 # ---- Pi / OMP: <agent dir>/sessions/<cwd mangled>/<timestamp>_<session id>.jsonl -------------
@@ -310,13 +323,16 @@ def _is_pi_session(path: str) -> bool:
         and not os.path.basename(relative).startswith("__")
 
 
-def pi_session_for(pid: int, kind: str) -> str | None:
+def pi_session_for(pid: int, kind: str, session_id: str | None = None) -> str | None:
     p = proc_info(pid)
-    if found := next(filter(_is_pi_session, p["fds"]), None):
-        return found
-    agent_dir = p["env"].get("PI_CODING_AGENT_DIR") or os.path.expanduser(f"~/.{kind}/agent")
+    home = p["env"].get("HOME") or os.path.expanduser("~")
+    agent_dir = p["env"].get("PI_CODING_AGENT_DIR") or os.path.join(home, f".{kind}", "agent")
     sessions = p["env"].get("PI_CODING_AGENT_SESSION_DIR") or os.path.join(agent_dir, "sessions")
-    return pi_session(p["cwd"], sessions, p["started"])
+    if session_id is not None:
+        suffix = f"_{session_id}.jsonl"
+        return next((f for f in p["fds"] if _is_pi_session(f) and f.endswith(suffix)), None) \
+            or next(glob.iglob(f"{glob.escape(sessions)}/*/*_{glob.escape(session_id)}.jsonl"), None)
+    return next(filter(_is_pi_session, p["fds"]), None) or pi_session(p["cwd"], sessions, p["started"])
 
 
 def pi_updates(entry: dict) -> list:
@@ -350,19 +366,15 @@ def pi_updates(entry: dict) -> list:
     return out
 
 
-class PiSession:
-    def __init__(self, pid: int, kind: str = "omp", path: str | None = None):
-        self.pid, self.kind = pid, kind
-        self.path = path or pi_session_for(pid, kind)  # None until the first message creates it
-        self.offset = os.path.getsize(self.path) if self.path else 0
+class PiSession(_Transcript):
+    def __init__(self, pid: int, kind: str = "omp", path: str | None = None, *, session_id: str | None = None):
+        self.pid, self.kind, self.session_id = pid, kind, session_id
+        super().__init__(path or pi_session_for(pid, kind, session_id), pi_updates, "compaction")
 
     async def poll(self) -> list:
-        if not self.path:  # created at the first turn and not held open yet (OMP); ~2ms
-            self.path, self.offset = pi_session_for(self.pid, self.kind), 0
-        if not self.path:
-            return []
-        out, self.offset = _parse_lines(self.path, _new_lines(self.path, self.offset), self.offset, pi_updates)
-        return out
+        if not self.path:  # created at the first turn and not held open yet (OMP)
+            self.path = pi_session_for(self.pid, self.kind, self.session_id)
+        return await super().poll()
 
 
 class ScreenDiff:
@@ -646,6 +658,13 @@ def _selfcheck() -> None:
         "user_message_chunk", Mark("user", ""), "agent_thought_chunk", "agent_message_chunk", "tool_call",
         "tool_call_update", "agent_message_chunk", TURN_END], ups
     assert ups[4].title == "bash: pwd" and ups[4].kind == "execute" and ups[5].content[0].content.text == "/work\n"
+    partial = '{"type":"message","message":{"role":"user","content":"live'
+    append(sess, {"type": "compaction"}, {"type": "message", "message": {"role": "user", "content": "recent"}}, partial)
+    replay = r.replay()
+    assert [u.content.text for u in replay if not isinstance(u, Mark)] == ["recent"], replay
+    append(sess, '"}}\n')
+    live = asyncio.run(r.poll())
+    assert [u.content.text for u in live if not isinstance(u, Mark)] == ["live"], live
     # OMP holds advisor side files open next to the session; they are not the session
     assert _is_pi_session("/h/.omp/agent/sessions/-w/2026_x.jsonl")
     assert not _is_pi_session("/h/.omp/agent/sessions/-w/2026_x/RostrSleepReview.jsonl")
